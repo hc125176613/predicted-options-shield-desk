@@ -73,6 +73,28 @@ def qty_rule_for(symbol: str) -> tuple[int, float]:
     return 2, 0.01
 
 
+def _urlopen_retry(req, timeout=30):
+    """Retry transient connection drops (not HTTP errors / 429)."""
+    last = None
+    for attempt in range(3):
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                body = resp.read()
+                if resp.headers.get('Content-Encoding') == 'gzip':
+                    import gzip as _gz
+                    body = _gz.decompress(body)
+            import io as _io
+            return _io.BytesIO(body)
+        except HTTPError:
+            raise
+        except Exception as exc:
+            if getattr(exc, 'code', None) == 429:
+                raise
+            last = exc
+            time.sleep(2 * (attempt + 1))
+    raise last
+
+
 def required_env(*names: str) -> str:
     for name in names:
         val = os.environ.get(name, "").strip()
@@ -90,14 +112,14 @@ def api_json(base_url: str, api_key: str, path: str, payload: dict[str, Any] | N
         data=data,
         method=method,
         headers={
-            "Accept": "application/json",
+            "Accept": "application/json", "Accept-Encoding": "gzip",
             "User-Agent": USER_AGENT,
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
         },
     )
     try:
-        with urlopen(req, timeout=30) as resp:
+        with _urlopen_retry(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
@@ -107,7 +129,7 @@ def api_json(base_url: str, api_key: str, path: str, payload: dict[str, Any] | N
 def fetch_external_json(url: str) -> dict[str, Any]:
     req = Request(url, method="GET", headers={"Accept": "application/json"})
     try:
-        with urlopen(req, timeout=15) as resp:
+        with _urlopen_retry(req, timeout=15) as resp:
             doc = json.loads(resp.read().decode("utf-8"))
             return doc if isinstance(doc, dict) else {}
     except HTTPError as exc:
@@ -179,6 +201,7 @@ class BotState:
     reference_price: float | None = None
     seq: int = 0
     history: dict[str, deque[float]] = field(default_factory=dict)
+    priced_at: dict[str, float] = field(default_factory=dict)
 
 
 def resolve_deribit_price(state: BotState, symbol: str) -> float | None:
